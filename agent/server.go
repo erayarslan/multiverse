@@ -2,89 +2,89 @@ package agent
 
 import (
 	"context"
-	"fmt"
+	"errors"
+	"io"
 	"log"
+	"math"
 	"net"
 	"strconv"
 	"sync"
 
 	"github.com/erayarslan/multiverse/common"
-
 	"github.com/erayarslan/multiverse/multipass"
-
 	"github.com/google/uuid"
-
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
-
-type Info struct {
-	Port int
-}
 
 type Server interface {
 	Serve() error
+	GracefulStop()
 	Port() int
+	Addr() string
 }
 
 type server struct {
 	UnimplementedRpcServer
 	multipassClient multipass.Client
 	listener        net.Listener
-	state           State
 	grpcServer      *grpc.Server
 	sshMap          map[string]SSH
 	sshMu           sync.RWMutex
 }
 
-func (s *server) GetSSH(uid string) SSH {
+func (s *server) addSSH(uid string, sess SSH) {
 	s.sshMu.Lock()
 	defer s.sshMu.Unlock()
-	return s.sshMap[uid]
-}
-
-func (s *server) addSSH(uid string, ssh SSH) {
-	s.sshMu.Lock()
-	defer s.sshMu.Unlock()
-	s.sshMap[uid] = ssh
+	s.sshMap[uid] = sess
 }
 
 func (s *server) removeSSH(uid string) {
 	s.sshMu.Lock()
-	defer s.sshMu.Unlock()
-	if ssh, ok := s.sshMap[uid]; ok {
-		err := ssh.Close()
-		if err != nil {
+	sess, ok := s.sshMap[uid]
+	delete(s.sshMap, uid)
+	s.sshMu.Unlock()
+
+	if ok && sess != nil {
+		if err := sess.Close(); err != nil {
 			log.Printf("failed to close ssh: %v", err)
 		}
 	}
-	delete(s.sshMap, uid)
+}
+
+func (s *server) closeAllSSH() {
+	s.sshMu.Lock()
+	sessions := make([]SSH, 0, len(s.sshMap))
+	for uid, sess := range s.sshMap {
+		sessions = append(sessions, sess)
+		delete(s.sshMap, uid)
+	}
+	s.sshMu.Unlock()
+
+	for _, sess := range sessions {
+		if sess != nil {
+			_ = sess.Close()
+		}
+	}
 }
 
 func (s *server) Serve() error {
 	return s.grpcServer.Serve(s.listener)
 }
 
+func (s *server) GracefulStop() {
+	s.closeAllSSH()
+	s.grpcServer.GracefulStop()
+}
+
 func (s *server) Port() int {
 	return s.listener.Addr().(*net.TCPAddr).Port
 }
 
-func (s *server) Instances(_ context.Context, _ *GetInstancesRequest) (*GetInstancesReply, error) {
-	multipassInstances := s.state.GetState().Instances
-
-	instances := make([]*Instance, len(multipassInstances))
-	for i, multipassInstance := range multipassInstances {
-		instances[i] = &Instance{
-			Name:  multipassInstance.Name,
-			State: multipassInstance.State,
-			Ipv4:  multipassInstance.Ipv4,
-			Image: multipassInstance.Image,
-		}
-	}
-
-	return &GetInstancesReply{
-		Instances: instances,
-	}, nil
+func (s *server) Addr() string {
+	return s.listener.Addr().String()
 }
 
 func (s *server) Launch(ctx context.Context, req *common.LaunchRequest) (*common.LaunchReply, error) {
@@ -95,65 +95,27 @@ func (s *server) Info(ctx context.Context, req *common.GetInfoRequest) (*common.
 	return s.multipassClient.Info(ctx, req)
 }
 
-type windowSize struct {
-	sig    chan *windowSize
-	width  int64
-	height int64
-}
-
-func (s *windowSize) setIfChanged(req *common.ShellRequest) {
-	width := req.GetWidth()
-	height := req.GetHeight()
-	if s.width != width || s.height != height {
-		s.width = width
-		s.height = height
-		s.sig <- s
-	}
-}
-
-type shellRequestReader struct {
-	stream     grpc.BidiStreamingServer[common.ShellRequest, common.ShellReply]
-	windowSize *windowSize
-}
-
-func NewShellRequestReader(
-	stream grpc.BidiStreamingServer[common.ShellRequest, common.ShellReply],
-	height int, width int,
-) *shellRequestReader {
-	return &shellRequestReader{
-		stream: stream,
-		windowSize: &windowSize{
-			width:  int64(width),
-			height: int64(height),
-			sig:    make(chan *windowSize, 1),
-		},
-	}
-}
-
-func (s *shellRequestReader) Read(p []byte) (n int, err error) {
-	in, err := s.stream.Recv()
-	if err != nil {
-		close(s.windowSize.sig)
-		return 0, err
-	}
-	s.windowSize.setIfChanged(in)
-	n = copy(p, in.GetInBuffer())
-	return n, nil
-}
-
 type shellReplyWriter struct {
 	stream grpc.BidiStreamingServer[common.ShellRequest, common.ShellReply]
+	sendMu *sync.Mutex
 	isErr  bool
 }
 
-func (s *shellReplyWriter) Write(p []byte) (n int, err error) {
-	reply := &common.ShellReply{}
-	if s.isErr {
-		reply.ErrBuffer = p
-	} else {
-		reply.OutBuffer = p
+func (w *shellReplyWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
 	}
-	err = s.stream.Send(reply)
+	payload := append([]byte(nil), p...)
+	reply := &common.ShellReply{}
+	if w.isErr {
+		reply.ErrBuffer = payload
+	} else {
+		reply.OutBuffer = payload
+	}
+
+	w.sendMu.Lock()
+	err := w.stream.Send(reply)
+	w.sendMu.Unlock()
 	if err != nil {
 		return 0, err
 	}
@@ -161,68 +123,189 @@ func (s *shellReplyWriter) Write(p []byte) (n int, err error) {
 	return len(p), nil
 }
 
-func (s *server) Shell(stream grpc.BidiStreamingServer[common.ShellRequest, common.ShellReply]) error { // nolint:funlen
-	md, ok := metadata.FromIncomingContext(stream.Context())
+type shellMetadata struct {
+	instanceName string
+	term         string
+	height       int
+	width        int
+	requestPTY   bool
+}
+
+func parseShellMetadata(ctx context.Context) (shellMetadata, error) {
+	md, ok := metadata.FromIncomingContext(ctx)
 	if !ok {
-		return fmt.Errorf("metadata not found in context")
+		return shellMetadata{}, status.Error(codes.InvalidArgument, "metadata not found in context")
 	}
 
-	height := md.Get("height")
-	if len(height) == 0 {
-		return fmt.Errorf("height not found in context")
-	}
-	h, _ := strconv.Atoi(height[0])
-
-	width := md.Get("width")
-	if len(width) == 0 {
-		return fmt.Errorf("width not found in context")
-	}
-	w, _ := strconv.Atoi(width[0])
-
-	stdout := &shellReplyWriter{stream: stream}
-	stderr := &shellReplyWriter{stream: stream, isErr: true}
-	stdin := NewShellRequestReader(stream, h, w)
-
-	instanceName := md.Get("instanceName")
-	if len(instanceName) == 0 {
-		return fmt.Errorf("instance name not found in context")
+	names := md.Get("instancename")
+	if len(names) == 0 || names[0] == "" {
+		return shellMetadata{}, status.Error(codes.InvalidArgument, "instance name not found in context")
 	}
 
-	info, err := s.multipassClient.SSHInfo(context.Background(), instanceName[0])
+	requestPTY := true
+	if ptyVals := md.Get("pty"); len(ptyVals) > 0 && ptyVals[0] != "" {
+		parsed, err := strconv.ParseBool(ptyVals[0])
+		if err != nil {
+			return shellMetadata{}, status.Errorf(codes.InvalidArgument, "invalid pty value: %q", ptyVals[0])
+		}
+		requestPTY = parsed
+	}
+
+	var h, w int
+	if requestPTY {
+		heights := md.Get("height")
+		if len(heights) == 0 {
+			return shellMetadata{}, status.Error(codes.InvalidArgument, "height not found in context")
+		}
+		var err error
+		h, err = strconv.Atoi(heights[0])
+		if err != nil || h <= 0 {
+			return shellMetadata{}, status.Errorf(codes.InvalidArgument, "invalid height: %q", heights[0])
+		}
+
+		widths := md.Get("width")
+		if len(widths) == 0 {
+			return shellMetadata{}, status.Error(codes.InvalidArgument, "width not found in context")
+		}
+		w, err = strconv.Atoi(widths[0])
+		if err != nil || w <= 0 {
+			return shellMetadata{}, status.Errorf(codes.InvalidArgument, "invalid width: %q", widths[0])
+		}
+	}
+
+	var term string
+	if terms := md.Get("term"); len(terms) > 0 {
+		term = terms[0]
+	}
+
+	return shellMetadata{
+		instanceName: names[0],
+		term:         term,
+		height:       h,
+		width:        w,
+		requestPTY:   requestPTY,
+	}, nil
+}
+
+type shellRequestReceiver interface {
+	Recv() (*common.ShellRequest, error)
+}
+
+func pumpShellInput(
+	ctx context.Context,
+	done <-chan struct{},
+	recv shellRequestReceiver,
+	stdin io.WriteCloser,
+	requestPTY bool,
+	initW, initH int,
+	onResize func(height, width int) error,
+) {
+	defer func() { _ = stdin.Close() }()
+
+	curW, curH := initW, initH
+	for {
+		in, err := recv.Recv()
+		if err != nil {
+			return
+		}
+		select {
+		case <-done:
+			return
+		default:
+		}
+
+		rw, rh := int(in.GetWidth()), int(in.GetHeight())
+		if requestPTY && rw > 0 && rh > 0 && (in.GetResize() || rw != curW || rh != curH) {
+			curW, curH = rw, rh
+			if onResize != nil {
+				if resizeErr := onResize(rh, rw); resizeErr != nil && !errors.Is(resizeErr, io.EOF) && ctx.Err() == nil {
+					log.Printf("failed to resize ssh: %v", resizeErr)
+				}
+			}
+		}
+
+		if data := in.GetInBuffer(); len(data) > 0 {
+			if _, writeErr := stdin.Write(data); writeErr != nil {
+				return
+			}
+		}
+	}
+}
+
+func (s *server) Shell(stream grpc.BidiStreamingServer[common.ShellRequest, common.ShellReply]) error {
+	ctx := stream.Context()
+	meta, err := parseShellMetadata(ctx)
 	if err != nil {
 		return err
 	}
 
-	id := uuid.Must(uuid.NewRandom()).String()
-	defer log.Printf("ssh disconnected: %s", id)
-	defer s.removeSSH(id)
-	ssh := NewSSH(info.Host, int(info.Port), info.Username, []byte(info.PrivKeyBase64), stdout, stderr, stdin, h, w)
-	s.addSSH(id, ssh)
-	log.Printf("ssh connected: %s", id)
-	go ssh.InheritSize(stdin.windowSize.sig)
-	if err = ssh.Start(); err != nil {
+	info, err := s.multipassClient.SSHInfo(ctx, meta.instanceName)
+	if err != nil {
 		return err
 	}
 
-	return nil
+	var sendMu sync.Mutex
+	stdout := &shellReplyWriter{stream: stream, sendMu: &sendMu}
+	stderr := &shellReplyWriter{stream: stream, sendMu: &sendMu, isErr: true}
+
+	id := uuid.Must(uuid.NewRandom()).String()
+	sess := NewSSH(SSHConfig{
+		Host:       info.GetHost(),
+		Port:       int(info.GetPort()),
+		Username:   info.GetUsername(),
+		PEMBytes:   []byte(info.GetPrivKeyBase64()),
+		Term:       meta.term,
+		Stdout:     stdout,
+		Stderr:     stderr,
+		Height:     meta.height,
+		Width:      meta.width,
+		RequestPTY: meta.requestPTY,
+	})
+	s.addSSH(id, sess)
+	defer log.Printf("ssh disconnected: %s", id)
+	defer s.removeSSH(id)
+
+	log.Printf("ssh connected: %s", id)
+	pumpDone := make(chan struct{})
+	exitCode, err := sess.Start(ctx, func(stdin io.WriteCloser) {
+		go pumpShellInput(ctx, pumpDone, stream, stdin, meta.requestPTY, meta.width, meta.height, sess.Resize)
+	})
+	close(pumpDone)
+	if err != nil {
+		return err
+	}
+
+	if exitCode > math.MaxInt32 {
+		exitCode = math.MaxInt32
+	} else if exitCode < math.MinInt32 {
+		exitCode = math.MinInt32
+	}
+	code := int32(exitCode)
+	sendMu.Lock()
+	sendErr := stream.Send(&common.ShellReply{ExitCode: &code})
+	sendMu.Unlock()
+	return sendErr
 }
 
-func NewServer(addr string, multipassClient multipass.Client, state State) (Server, error) {
-	lis, err := net.Listen("tcp", fmt.Sprintf("%s:0", addr))
+func NewServer(addr string, multipassClient multipass.Client, sec common.SecurityConfig) (Server, error) {
+	bindAddr := net.JoinHostPort(addr, "0")
+	opts, err := common.ServerOptions(bindAddr, sec)
 	if err != nil {
 		return nil, err
 	}
 
-	var opts []grpc.ServerOption
+	lis, err := net.Listen("tcp", bindAddr)
+	if err != nil {
+		return nil, err
+	}
+
 	grpcServer := grpc.NewServer(opts...)
-	server := &server{
+	srv := &server{
 		multipassClient: multipassClient,
 		listener:        lis,
 		grpcServer:      grpcServer,
 		sshMap:          make(map[string]SSH),
-		sshMu:           sync.RWMutex{},
-		state:           state,
 	}
-	RegisterRpcServer(grpcServer, server)
-	return server, nil
+	RegisterRpcServer(grpcServer, srv)
+	return srv, nil
 }

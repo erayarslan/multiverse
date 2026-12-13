@@ -1,38 +1,51 @@
-linters-settings:
-  lll:
-    line-length: 140
-  funlen:
-    lines: 70
+version: "2"
 
 linters:
-  disable-all: true
+  default: none
   enable:
     - bodyclose
-    - errcheck
     - dupl
+    - errcheck
     - exhaustive
-    - funlen
     - goconst
     - gocritic
     - gocyclo
-    - gosimple
-    - govet
     - gosec
+    - govet
     - ineffassign
     - lll
     - misspell
     - nakedret
-    - gofumpt
+    - prealloc
     - staticcheck
-    - stylecheck
-    - typecheck
     - unconvert
     - unparam
     - unused
     - whitespace
-    - prealloc
+  settings:
+    lll:
+      line-length: 140
+    gocyclo:
+      min-complexity: 25
+    dupl:
+      threshold: 150
+  exclusions:
+    generated: strict
+    paths:
+      - ".*\\.pb\\.go$"
+    rules:
+      - path: "_test\\.go"
+        linters:
+          - dupl
+          - goconst
+          - gocyclo
+          - gosec
+          - lll
 
-service:
-  golangci-lint-version: 1.62.0
-  prepare:
-    - echo "here I can run custom commands, but no preparation needed for this repo"
+formatters:
+  enable:
+    - gofumpt
+  exclusions:
+    generated: strict
+    paths:
+      - ".*\\.pb\\.go$"

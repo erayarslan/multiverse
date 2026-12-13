@@ -1,50 +1,84 @@
 package role
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"log"
+	"sync"
 
 	"github.com/erayarslan/multiverse/api"
 	"github.com/erayarslan/multiverse/cluster"
 	"github.com/erayarslan/multiverse/config"
+	"google.golang.org/grpc"
 )
 
 type master struct {
-	cfg *config.Config
+	cfg           *config.Config
+	clusterServer cluster.Server
+	apiServer     api.Server
+	wg            sync.WaitGroup
+	mu            sync.Mutex
+	stopped       bool
 }
 
-func (c *master) Execute() error {
-	log.Printf("master addr: %s", c.cfg.MasterAddr)
+func (m *master) Execute(_ context.Context) error {
+	sec := m.cfg.SecurityConfig()
 
-	clusterServer, err := cluster.NewServer(c.cfg.MasterAddr)
+	log.Printf("master addr: %s", m.cfg.MasterAddr)
+	clusterServer, err := cluster.NewServer(m.cfg.MasterAddr, sec)
 	if err != nil {
-		log.Fatalf("error while creating master: %v", err)
+		return fmt.Errorf("error while creating cluster server: %w", err)
 	}
 
-	log.Printf("api server addr: %s", c.cfg.APIServerAddr)
-
-	apiServer, err := api.NewServer(c.cfg.APIServerAddr, clusterServer)
+	log.Printf("api server addr: %s", m.cfg.APIServerAddr)
+	apiServer, err := api.NewServer(m.cfg.APIServerAddr, clusterServer, sec)
 	if err != nil {
-		log.Fatalf("error while creating api server: %v", err)
+		clusterServer.GracefulStop()
+		return fmt.Errorf("error while creating api server: %w", err)
 	}
 
+	m.mu.Lock()
+	m.clusterServer = clusterServer
+	m.apiServer = apiServer
+	m.mu.Unlock()
+
+	m.wg.Add(2)
 	go func() {
-		var err error
-		if err = clusterServer.Serve(); err != nil {
-			log.Fatalf("error while serving api server: %v", err)
+		defer m.wg.Done()
+		if err := clusterServer.Serve(); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+			log.Printf("error while serving cluster server: %v", err)
 		}
 	}()
 
 	go func() {
-		var err error
-		if err = apiServer.Serve(); err != nil {
-			log.Fatalf("error while serving master: %v", err)
+		defer m.wg.Done()
+		if err := apiServer.Serve(); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+			log.Printf("error while serving api server: %v", err)
 		}
 	}()
 
 	return nil
 }
 
-func (c *master) GracefulShutdown() error {
+func (m *master) GracefulShutdown() error {
+	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		return nil
+	}
+	m.stopped = true
+	apiServer := m.apiServer
+	clusterServer := m.clusterServer
+	m.mu.Unlock()
+
+	if apiServer != nil {
+		apiServer.GracefulStop()
+	}
+	if clusterServer != nil {
+		clusterServer.GracefulStop()
+	}
+	m.wg.Wait()
 	return nil
 }
 

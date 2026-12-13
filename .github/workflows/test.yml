@@ -2,10 +2,10 @@ name: Test
 
 on:
   push:
-    branches: [ master ]
+    branches: [master]
   pull_request:
-    branches: [ master ]
-    types: [ opened, reopened, synchronize ]
+    branches: [master]
+    types: [opened, reopened, synchronize]
   workflow_dispatch:
 
 concurrency:
@@ -13,18 +13,39 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
-    if: "!contains(github.event.commits[0].message, 'chore:')"
+  unit-and-integration:
+    if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore:')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+
+      - name: Run unit and integration tests
+        run: make test
+
+  multipass-e2e:
+    if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore:')
     runs-on: ubuntu-latest
     steps:
       - name: Install Multipass
         run: |
           sudo snap install multipass --channel latest/stable
           sudo chmod a+w /var/snap/multipass/common/multipass_socket
+          if [ -f /var/snap/multipass/common/data/multipassd/multipass_root_cert.pem ]; then
+            sudo chmod a+rx /var/snap/multipass/common/data /var/snap/multipass/common/data/multipassd
+            sudo chmod a+r /var/snap/multipass/common/data/multipassd/multipass_root_cert.pem
+          fi
 
-      - name: Launch Multipass
+      - name: Launch Multipass primary instance
         run: |
-          sleep 30
+          multipass version
           multipass start --timeout 1200
 
       - name: Checkout
@@ -35,16 +56,15 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.23'
+          go-version: '1.24'
 
-      - name: Install dependencies and Build
-        run: go mod tidy && make build
+      - name: Build
+        run: make build
 
-      - name: Run
-        run: make test
+      - name: Run Multipass E2E integration tests
+        run: make test-multipass
 
-      - name: Delete Multipass
+      - name: Delete Multipass instances
         if: always()
         run: |
-          multipass delete primary
-          multipass purge
+          multipass delete --all --purge || true

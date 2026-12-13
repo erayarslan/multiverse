@@ -4,9 +4,7 @@ import (
 	"context"
 
 	"github.com/erayarslan/multiverse/common"
-
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 )
 
 type client struct {
@@ -15,7 +13,6 @@ type client struct {
 }
 
 type Client interface {
-	Instances(ctx context.Context, request *GetInstancesRequest) (*GetInstancesReply, error)
 	Info(ctx context.Context, request *common.GetInfoRequest) (*common.GetInfoReply, error)
 	Shell(ctx context.Context) (grpc.BidiStreamingClient[common.ShellRequest, common.ShellReply], error)
 	Close() error
@@ -23,11 +20,10 @@ type Client interface {
 }
 
 func (c *client) Close() error {
+	if c.conn == nil {
+		return nil
+	}
 	return c.conn.Close()
-}
-
-func (c *client) Instances(ctx context.Context, request *GetInstancesRequest) (*GetInstancesReply, error) {
-	return c.client.Instances(ctx, request)
 }
 
 func (c *client) Info(ctx context.Context, request *common.GetInfoRequest) (*common.GetInfoReply, error) {
@@ -42,15 +38,17 @@ func (c *client) Shell(ctx context.Context) (grpc.BidiStreamingClient[common.She
 	return c.client.Shell(ctx)
 }
 
-func NewClient(addr string) (Client, error) {
-	opts := []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
+func NewClient(addr string, sec common.SecurityConfig) (Client, error) {
+	opts, err := common.ClientDialOptions(sec)
+	if err != nil {
+		return nil, err
+	}
 	conn, err := grpc.NewClient(addr, opts...)
 	if err != nil {
 		return nil, err
 	}
-	rpcClient := NewRpcClient(conn)
 	return &client{
 		conn:   conn,
-		client: rpcClient,
+		client: NewRpcClient(conn),
 	}, nil
 }

@@ -1,0 +1,199 @@
+package role
+
+import (
+	"bytes"
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/erayarslan/multiverse/agent"
+	"github.com/erayarslan/multiverse/api"
+	"github.com/erayarslan/multiverse/common"
+	"github.com/erayarslan/multiverse/config"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+type stubAPIClient struct {
+	instancesReply *api.GetInstancesReply
+	nodesReply     *api.GetNodesReply
+	infoReply      *api.GetInfoReply
+	launchReply    *common.LaunchReply
+	closed         bool
+}
+
+func (s *stubAPIClient) Instances(_ context.Context) (*api.GetInstancesReply, error) {
+	return s.instancesReply, nil
+}
+
+func (s *stubAPIClient) Nodes(_ context.Context) (*api.GetNodesReply, error) {
+	return s.nodesReply, nil
+}
+
+func (s *stubAPIClient) Info(_ context.Context) (*api.GetInfoReply, error) {
+	return s.infoReply, nil
+}
+
+func (s *stubAPIClient) Shell(_ context.Context, _, _ string) error { return nil }
+
+func (s *stubAPIClient) ShellWithIO(_ context.Context, _ api.ShellIO) error {
+	return nil
+}
+
+func (s *stubAPIClient) Launch(_ context.Context, _ *common.LaunchRequest) (*common.LaunchReply, error) {
+	return s.launchReply, nil
+}
+
+func (s *stubAPIClient) Close() error {
+	s.closed = true
+	return nil
+}
+
+func TestClientFormattingEdgeCases(t *testing.T) {
+	t.Run("instances joins multiple IPv4 with commas without breaking rows", func(t *testing.T) {
+		var out bytes.Buffer
+		c := &client{
+			apiClient: &stubAPIClient{
+				instancesReply: &api.GetInstancesReply{
+					Instances: []*api.Instance{
+						{
+							NodeName: "node-1",
+							Instance: &agent.Instance{
+								Name:  "primary",
+								State: "Running",
+								Ipv4:  []string{"10.0.0.10", "192.168.1.10"},
+								Image: "24.04 LTS",
+							},
+						},
+					},
+				},
+			},
+			out: &out,
+		}
+		if err := c.instances(context.Background()); err != nil {
+			t.Fatalf("instances failed: %v", err)
+		}
+		lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+		if len(lines) != 2 {
+			t.Fatalf("expected 2 lines (header + 1 instance), got %d:\n%s", len(lines), out.String())
+		}
+		if !strings.Contains(lines[1], "10.0.0.10, 192.168.1.10") {
+			t.Fatalf("expected comma-joined IPs on same row, got: %q", lines[1])
+		}
+	})
+
+	t.Run("nodes handles nil resource and formats GiB", func(t *testing.T) {
+		var out bytes.Buffer
+		c := &client{
+			apiClient: &stubAPIClient{
+				nodesReply: &api.GetNodesReply{
+					Nodes: []*api.Node{
+						{
+							Name:     "node-empty",
+							Ipv4:     []string{"127.0.0.1:40001"},
+							Resource: nil,
+						},
+						{
+							Name:     "node-ok",
+							Ipv4:     []string{"127.0.0.1:40002"},
+							LastSync: timestamppb.New(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)),
+							Resource: &agent.Resource{
+								Cpu:    &agent.CPU{Total: 8, Available: 6},
+								Memory: &agent.Memory{Total: 16 * common.GiB, Available: 7*common.GiB + 512*common.MiB},
+								Disk:   &agent.Disk{Total: 100 * common.GiB, Available: 42 * common.GiB},
+							},
+						},
+					},
+				},
+			},
+			out: &out,
+		}
+		if err := c.nodes(context.Background()); err != nil {
+			t.Fatalf("nodes failed: %v", err)
+		}
+		got := out.String()
+		if !strings.Contains(got, "7.5GiB") || !strings.Contains(got, "42.0GiB") {
+			t.Fatalf("expected GiB formatting, got:\n%s", got)
+		}
+		if !strings.Contains(got, "node-empty") {
+			t.Fatalf("expected node-empty row, got:\n%s", got)
+		}
+	})
+
+	t.Run("info handles stopped instances with empty usage strings", func(t *testing.T) {
+		var out bytes.Buffer
+		c := &client{
+			apiClient: &stubAPIClient{
+				infoReply: &api.GetInfoReply{
+					Instances: []*api.GetInfoInstance{
+						{
+							NodeName: "node-1",
+							Instance: &common.GetInfoInstance{
+								Name:        "stopped-vm",
+								State:       "Stopped",
+								CpuCount:    "2",
+								Load:        "",
+								DiskUsage:   "",
+								DiskTotal:   "5368709120",
+								MemoryUsage: "",
+								MemoryTotal: "1073741824",
+							},
+						},
+						{
+							NodeName: "node-1",
+							Instance: &common.GetInfoInstance{
+								Name:        "running-vm",
+								State:       "Running",
+								CpuCount:    "2",
+								Load:        "0.10 0.05 0.01",
+								DiskUsage:   "2147483648",
+								DiskTotal:   "5368709120",
+								MemoryUsage: "536870912",
+								MemoryTotal: "1073741824",
+							},
+						},
+					},
+				},
+			},
+			out: &out,
+		}
+		if err := c.info(context.Background()); err != nil {
+			t.Fatalf("info failed on stopped instance: %v", err)
+		}
+		got := out.String()
+		if !strings.Contains(got, "stopped-vm") || !strings.Contains(got, "- out of 5.0GiB") {
+			t.Fatalf("unexpected stopped VM info output:\n%s", got)
+		}
+		if !strings.Contains(got, "2.0GiB out of 5.0GiB") || !strings.Contains(got, "0.5GiB out of 1.0GiB") {
+			t.Fatalf("unexpected running VM info output:\n%s", got)
+		}
+	})
+}
+
+func TestClientActionValidationAndNilShutdown(t *testing.T) {
+	cfg, err := config.ParseConfig([]string{"-client"})
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	cl := NewClientWithWriter(cfg, nil, &bytes.Buffer{})
+	if err := cl.Execute(context.Background()); err == nil {
+		t.Fatal("expected error when no client action flag is set")
+	}
+	// Must not panic when apiClient was never initialized.
+	if err := cl.GracefulShutdown(); err != nil {
+		t.Fatalf("GracefulShutdown on unstarted client failed: %v", err)
+	}
+
+	cfgMulti, _ := config.ParseConfig([]string{"-client", "-nodes", "-instances"})
+	if err := NewClientWithWriter(cfgMulti, nil, &bytes.Buffer{}).Execute(context.Background()); err == nil {
+		t.Fatal("expected error when multiple client actions are specified")
+	}
+
+	// Unstarted master & worker shutdown must not panic.
+	if err := NewMaster(cfg).GracefulShutdown(); err != nil {
+		t.Fatalf("GracefulShutdown on unstarted master failed: %v", err)
+	}
+	if err := NewWorker(cfg).GracefulShutdown(); err != nil {
+		t.Fatalf("GracefulShutdown on unstarted worker failed: %v", err)
+	}
+}

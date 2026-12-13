@@ -6,7 +6,6 @@ option go_package = "github.com/erayarslan/multiverse/agent";
 import "common/common.proto";
 
 service Rpc {
-  rpc instances (GetInstancesRequest) returns (GetInstancesReply) {};
   rpc info (common.GetInfoRequest) returns (common.GetInfoReply) {};
   rpc shell (stream common.ShellRequest) returns (stream common.ShellReply) {};
   rpc launch (common.LaunchRequest) returns (common.LaunchReply) {};
@@ -33,23 +32,9 @@ message Resource {
   Disk disk = 3;
 }
 
-message GetInfoRequest {
-}
-
-message GetInfoReply {
-  Resource resource = 1;
-}
-
 message Instance {
   string name = 1;
   string state = 2;
   repeated string ipv4 = 3;
   string image = 4;
-}
-
-message GetInstancesRequest {
-}
-
-message GetInstancesReply {
-  repeated Instance instances = 1;
 }

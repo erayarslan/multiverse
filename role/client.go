@@ -3,15 +3,15 @@ package role
 import (
 	"context"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"strconv"
 	"strings"
 	"text/tabwriter"
 
-	"github.com/erayarslan/multiverse/common"
-
 	"github.com/erayarslan/multiverse/api"
+	"github.com/erayarslan/multiverse/common"
 	"github.com/erayarslan/multiverse/config"
 )
 
@@ -19,174 +19,245 @@ type client struct {
 	apiClient api.Client
 	cfg       *config.Config
 	doneCh    chan struct{}
+	out       io.Writer
 }
 
-func (c *client) instances() {
-	getInstancesReply, err := c.apiClient.Instances(context.Background())
+func (c *client) instances(ctx context.Context) error {
+	getInstancesReply, err := c.apiClient.Instances(ctx)
 	if err != nil {
-		log.Fatalf("error while instances: %v", err)
+		return fmt.Errorf("error while listing instances: %w", err)
 	}
 
-	w := tabwriter.NewWriter(os.Stdout, 10, 1, 5, ' ', 0)
-
+	w := tabwriter.NewWriter(c.out, 10, 1, 5, ' ', 0)
 	fs := "%s\t%s\t%s\t%s\t%s\n"
-	_, err = fmt.Fprintf(w, fs, "Node Name", "Instance Name", "State", "IPv4", "Image")
-	if err != nil {
-		return
+	if _, err = fmt.Fprintf(w, fs, "Node Name", "Instance Name", "State", "IPv4", "Image"); err != nil {
+		return err
 	}
-	for _, n := range getInstancesReply.Instances {
-		_, err = fmt.Fprintf(w, fs, n.NodeName, n.Instance.Name, n.Instance.State, strings.Join(n.Instance.Ipv4, "\n"), n.Instance.Image)
-		if err != nil {
-			return
+	for _, n := range getInstancesReply.GetInstances() {
+		inst := n.GetInstance()
+		ipv4 := "-"
+		if addrs := inst.GetIpv4(); len(addrs) > 0 {
+			ipv4 = strings.Join(addrs, ", ")
+		}
+		image := inst.GetImage()
+		if image == "" {
+			image = "-"
+		}
+		if _, err = fmt.Fprintf(w, fs, n.GetNodeName(), inst.GetName(), inst.GetState(), ipv4, image); err != nil {
+			return err
 		}
 	}
 
-	err = w.Flush()
-	if err != nil {
-		return
-	}
+	return w.Flush()
 }
 
-func (c *client) nodes() {
-	getNodesReply, err := c.apiClient.Nodes(context.Background())
+func (c *client) nodes(ctx context.Context) error {
+	getNodesReply, err := c.apiClient.Nodes(ctx)
 	if err != nil {
-		log.Fatalf("error while nodes: %v", err)
+		return fmt.Errorf("error while listing nodes: %w", err)
 	}
 
-	w := tabwriter.NewWriter(os.Stdout, 10, 1, 5, ' ', 0)
-
+	w := tabwriter.NewWriter(c.out, 10, 1, 5, ' ', 0)
 	fs := "%s\t%s\t%s\t%s\t%s\t%s\n"
-	_, err = fmt.Fprintf(w, fs, "Node Name", "IPv4", "Cpu", "Mem", "Disk", "Last Sync")
-	if err != nil {
-		return
+	if _, err = fmt.Fprintf(w, fs, "Node Name", "IPv4", "Cpu", "Mem", "Disk", "Last Sync"); err != nil {
+		return err
 	}
-	for _, n := range getNodesReply.Nodes {
-		_, err = fmt.Fprintf(w, fs,
-			n.Name,
-			strings.Join(n.Ipv4, "\n"),
-			fmt.Sprintf("%d", n.Resource.Cpu.Available),
-			fmt.Sprintf("%vGb", n.Resource.Memory.Available/1024/1024/1024),
-			fmt.Sprintf("%vGb", n.Resource.Disk.Available/1024/1024/1024),
-			n.LastSync.AsTime().Format("2006-01-02 15:04:05 MST"),
-		)
-		if err != nil {
-			return
+	for _, n := range getNodesReply.GetNodes() {
+		ipv4 := "-"
+		if addrs := n.GetIpv4(); len(addrs) > 0 {
+			ipv4 = strings.Join(addrs, ", ")
+		}
+
+		cpuStr, memStr, diskStr := "-", "-", "-"
+		if res := n.GetResource(); res != nil {
+			if res.GetCpu() != nil {
+				cpuStr = fmt.Sprintf("%d", res.GetCpu().GetAvailable())
+			}
+			if res.GetMemory() != nil {
+				memStr = common.FormatBytesGiB(res.GetMemory().GetAvailable())
+			}
+			if res.GetDisk() != nil {
+				diskStr = common.FormatBytesGiB(res.GetDisk().GetAvailable())
+			}
+		}
+
+		lastSync := "-"
+		if ts := n.GetLastSync(); ts != nil {
+			lastSync = ts.AsTime().UTC().Format("2006-01-02 15:04:05 MST")
+		}
+
+		if _, err = fmt.Fprintf(w, fs, n.GetName(), ipv4, cpuStr, memStr, diskStr, lastSync); err != nil {
+			return err
 		}
 	}
 
-	err = w.Flush()
-	if err != nil {
-		return
+	return w.Flush()
+}
+
+func formatUsagePair(usageStr, totalStr string) string {
+	usage, usageErr := parseOptionalBytes(usageStr)
+	total, totalErr := parseOptionalBytes(totalStr)
+
+	switch {
+	case usageErr == nil && totalErr == nil:
+		return fmt.Sprintf("%s out of %s", common.FormatBytesGiB(usage), common.FormatBytesGiB(total))
+	case totalErr == nil:
+		return fmt.Sprintf("- out of %s", common.FormatBytesGiB(total))
+	default:
+		return "-"
 	}
 }
 
-func (c *client) info() {
-	getInfoReply, err := c.apiClient.Info(context.Background())
-	if err != nil {
-		log.Fatalf("error while info: %v", err)
+func parseOptionalBytes(raw string) (uint64, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, fmt.Errorf("empty")
 	}
-
-	w := tabwriter.NewWriter(os.Stdout, 10, 1, 5, ' ', 0)
-
-	fs := "%s\t%s\t%s\t%s\t%s\t%s\n"
-	_, err = fmt.Fprintf(w, fs, "Node Name", "Instance Name", "Cpu", "Load", "Disk", "Memory")
-	if err != nil {
-		return
+	v, err := strconv.ParseFloat(trimmed, 64)
+	if err != nil || v < 0 {
+		return 0, fmt.Errorf("invalid byte value %q", raw)
 	}
-	for _, n := range getInfoReply.Instances {
-		diskUsage, err := strconv.ParseFloat(n.Instance.DiskUsage, 64)
-		if err != nil {
-			log.Fatalf("error while parsing disk usage: %v", err)
-		}
-		diskTotal, err := strconv.ParseFloat(n.Instance.DiskTotal, 64)
-		if err != nil {
-			log.Fatalf("error while parsing disk total: %v", err)
-		}
-		memoryUsage, err := strconv.ParseFloat(n.Instance.MemoryUsage, 64)
-		if err != nil {
-			log.Fatalf("error while parsing memory usage: %v", err)
-		}
-		memoryTotal, err := strconv.ParseFloat(n.Instance.MemoryTotal, 64)
-		if err != nil {
-			log.Fatalf("error while parsing memory total: %v", err)
-		}
-
-		_, err = fmt.Fprintf(w, fs, n.NodeName, n.Instance.Name, n.Instance.CpuCount, n.Instance.Load,
-			fmt.Sprintf("%.1fGiB out of %.1fGiB", diskUsage/1024/1024/1024, diskTotal/1024/1024/1024),
-			fmt.Sprintf("%.1fGiB out of %.1fGiB", memoryUsage/1024/1024/1024, memoryTotal/1024/1024/1024),
-		)
-		if err != nil {
-			return
-		}
-	}
-
-	err = w.Flush()
-	if err != nil {
-		return
-	}
+	return uint64(v), nil
 }
 
-func (c *client) shell() {
-	err := c.apiClient.Shell(context.Background(), c.cfg.ShellInstanceName)
+func (c *client) info(ctx context.Context) error {
+	getInfoReply, err := c.apiClient.Info(ctx)
 	if err != nil {
-		log.Fatalf("error while shell: %v", err)
+		return fmt.Errorf("error while getting info: %w", err)
 	}
+
+	w := tabwriter.NewWriter(c.out, 10, 1, 5, ' ', 0)
+	fs := "%s\t%s\t%s\t%s\t%s\t%s\t%s\n"
+	if _, err = fmt.Fprintf(w, fs, "Node Name", "Instance Name", "State", "Cpu", "Load", "Disk", "Memory"); err != nil {
+		return err
+	}
+	for _, n := range getInfoReply.GetInstances() {
+		inst := n.GetInstance()
+		state := inst.GetState()
+		if state == "" {
+			state = "-"
+		}
+		cpuCount := inst.GetCpuCount()
+		if cpuCount == "" {
+			cpuCount = "-"
+		}
+		load := inst.GetLoad()
+		if load == "" {
+			load = "-"
+		}
+		diskStr := formatUsagePair(inst.GetDiskUsage(), inst.GetDiskTotal())
+		memStr := formatUsagePair(inst.GetMemoryUsage(), inst.GetMemoryTotal())
+
+		if _, err = fmt.Fprintf(w, fs, n.GetNodeName(), inst.GetName(), state, cpuCount, load, diskStr, memStr); err != nil {
+			return err
+		}
+	}
+
+	return w.Flush()
 }
 
-func (c *client) launch() {
-	// parse c.cfg.LaunchNumCores to int32
+func (c *client) shell(ctx context.Context) error {
+	return c.apiClient.Shell(ctx, c.cfg.ShellInstanceName, c.cfg.ShellNodeName)
+}
+
+func (c *client) launch(ctx context.Context) error {
 	numCores, err := strconv.ParseInt(c.cfg.LaunchNumCores, 10, 32)
-	if err != nil {
-		log.Fatalf("error while parsing num cores: %v", err)
+	if err != nil || numCores <= 0 {
+		return fmt.Errorf("invalid launch-num-cores %q", c.cfg.LaunchNumCores)
 	}
 
-	_, err = c.apiClient.Launch(context.Background(), &common.LaunchRequest{
+	reply, err := c.apiClient.Launch(ctx, &common.LaunchRequest{
 		InstanceName: c.cfg.LaunchInstanceName,
+		Image:        c.cfg.LaunchImage,
+		NodeName:     c.cfg.LaunchNodeName,
 		NumCores:     int32(numCores),
 		MemSize:      c.cfg.LaunchMemSize,
 		DiskSpace:    c.cfg.LaunchDiskSpace,
 	})
 	if err != nil {
-		log.Fatalf("error while launch: %v", err)
+		return fmt.Errorf("error while launching instance: %w", err)
 	}
 
-	log.Printf("instance %s launched", c.cfg.LaunchInstanceName)
+	name := reply.GetInstanceName()
+	if name == "" {
+		name = c.cfg.LaunchInstanceName
+	}
+	if node := reply.GetNodeName(); node != "" {
+		_, err = fmt.Fprintf(c.out, "instance %s launched on node %s\n", name, node)
+		return err
+	}
+	_, err = fmt.Fprintf(c.out, "instance %s launched\n", name)
+	return err
 }
 
-func (c *client) Execute() error {
+func (c *client) countSelectedActions() int {
+	count := 0
+	for _, flagVal := range []bool{c.cfg.Instances, c.cfg.Nodes, c.cfg.Shell, c.cfg.Launch, c.cfg.Info} {
+		if flagVal {
+			count++
+		}
+	}
+	return count
+}
+
+func (c *client) Execute(ctx context.Context) error {
+	actions := c.countSelectedActions()
+	if actions == 0 {
+		return fmt.Errorf("no client action specified (use -nodes, -instances, -info, -shell, or -launch)")
+	}
+	if actions > 1 {
+		return fmt.Errorf("multiple client actions specified; choose only one")
+	}
+
 	log.Printf("api server addr: %s", c.cfg.APIServerAddr)
 
-	var err error
-	c.apiClient, err = api.NewClient(c.cfg.APIServerAddr)
+	apiClient, err := api.NewClient(c.cfg.APIServerAddr, c.cfg.SecurityConfig())
 	if err != nil {
-		log.Fatalf("error while creating api client: %v", err)
+		return fmt.Errorf("error while creating api client: %w", err)
 	}
+	c.apiClient = apiClient
 
 	switch {
 	case c.cfg.Instances:
-		c.instances()
+		err = c.instances(ctx)
 	case c.cfg.Nodes:
-		c.nodes()
+		err = c.nodes(ctx)
 	case c.cfg.Shell:
-		c.shell()
+		err = c.shell(ctx)
 	case c.cfg.Launch:
-		c.launch()
+		err = c.launch(ctx)
 	case c.cfg.Info:
-		c.info()
+		err = c.info(ctx)
 	}
 
-	c.doneCh <- struct{}{}
+	if c.doneCh != nil {
+		select {
+		case c.doneCh <- struct{}{}:
+		default:
+		}
+	}
 
-	return nil
+	return err
 }
 
 func (c *client) GracefulShutdown() error {
+	if c.apiClient == nil {
+		return nil
+	}
 	return c.apiClient.Close()
 }
 
 func NewClient(cfg *config.Config, doneCh chan struct{}) Role {
+	return NewClientWithWriter(cfg, doneCh, os.Stdout)
+}
+
+func NewClientWithWriter(cfg *config.Config, doneCh chan struct{}, out io.Writer) Role {
+	if out == nil {
+		out = os.Stdout
+	}
 	return &client{
 		cfg:    cfg,
 		doneCh: doneCh,
+		out:    out,
 	}
 }

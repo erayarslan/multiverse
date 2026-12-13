@@ -4,25 +4,28 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"sort"
 	"strconv"
-	"strings"
 	"sync"
+	"time"
 
 	"github.com/erayarslan/multiverse/agent"
 	"github.com/erayarslan/multiverse/common"
-
-	"google.golang.org/grpc/metadata"
-	"google.golang.org/protobuf/types/known/timestamppb"
-
 	"github.com/google/uuid"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+const gracefulStopTimeout = 2 * time.Second
 
 type WorkerInfo struct {
 	AgentClient agent.Client
 	IPPort      string
-	Stream      grpc.BidiStreamingServer[SyncRequest, SyncReply]
 	State       *State
 	LastSync    *timestamppb.Timestamp
 	NodeName    string
@@ -34,19 +37,54 @@ type server struct {
 	listener      net.Listener
 	workerInfoMap map[string]*WorkerInfo
 	grpcServer    *grpc.Server
+	agentSec      common.SecurityConfig
 	workersMu     sync.RWMutex
 }
 
 type Server interface {
 	IterateWorkers(callback func(info *WorkerInfo) bool)
 	Serve() error
+	GracefulStop()
+	Addr() string
 }
 
+// IterateWorkers snapshots all synced workers under RLock, releases the lock, and invokes
+// callback in deterministic order so callbacks may safely perform network RPCs.
 func (s *server) IterateWorkers(callback func(info *WorkerInfo) bool) {
-	s.workersMu.Lock()
-	defer s.workersMu.Unlock()
+	s.workersMu.RLock()
+	snapshot := make([]*WorkerInfo, 0, len(s.workerInfoMap))
 	for _, workerInfo := range s.workerInfoMap {
-		if workerInfo.State == nil || !callback(workerInfo) {
+		if workerInfo.State == nil {
+			continue
+		}
+		var stateCopy *State
+		if workerInfo.State != nil {
+			stateCopy = proto.Clone(workerInfo.State).(*State)
+		}
+		var syncCopy *timestamppb.Timestamp
+		if workerInfo.LastSync != nil {
+			syncCopy = proto.Clone(workerInfo.LastSync).(*timestamppb.Timestamp)
+		}
+		snapshot = append(snapshot, &WorkerInfo{
+			AgentClient: workerInfo.AgentClient,
+			IPPort:      workerInfo.IPPort,
+			State:       stateCopy,
+			LastSync:    syncCopy,
+			NodeName:    workerInfo.NodeName,
+			UUID:        workerInfo.UUID,
+		})
+	}
+	s.workersMu.RUnlock()
+
+	sort.Slice(snapshot, func(i, j int) bool {
+		if snapshot[i].NodeName != snapshot[j].NodeName {
+			return snapshot[i].NodeName < snapshot[j].NodeName
+		}
+		return snapshot[i].UUID < snapshot[j].UUID
+	})
+
+	for _, workerInfo := range snapshot {
+		if !callback(workerInfo) {
 			break
 		}
 	}
@@ -70,18 +108,56 @@ func (s *server) updateState(uid string, state *State) error {
 
 func (s *server) removeWorkerInfo(uid string) {
 	s.workersMu.Lock()
-	defer s.workersMu.Unlock()
-	if workerInfo, ok := s.workerInfoMap[uid]; ok {
-		err := workerInfo.AgentClient.Close()
-		if err != nil {
+	workerInfo, ok := s.workerInfoMap[uid]
+	delete(s.workerInfoMap, uid)
+	s.workersMu.Unlock()
+
+	if ok && workerInfo.AgentClient != nil {
+		if err := workerInfo.AgentClient.Close(); err != nil {
 			log.Printf("failed to close agent client of worker: %v", err)
 		}
 	}
-	delete(s.workerInfoMap, uid)
+}
+
+func (s *server) closeAllWorkers() {
+	s.workersMu.Lock()
+	clients := make([]agent.Client, 0, len(s.workerInfoMap))
+	for uid, info := range s.workerInfoMap {
+		if info.AgentClient != nil {
+			clients = append(clients, info.AgentClient)
+		}
+		delete(s.workerInfoMap, uid)
+	}
+	s.workersMu.Unlock()
+
+	for _, c := range clients {
+		_ = c.Close()
+	}
 }
 
 func (s *server) Serve() error {
 	return s.grpcServer.Serve(s.listener)
+}
+
+func (s *server) GracefulStop() {
+	done := make(chan struct{})
+	go func() {
+		s.grpcServer.GracefulStop()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(gracefulStopTimeout):
+		s.grpcServer.Stop()
+		<-done
+	}
+
+	s.closeAllWorkers()
+}
+
+func (s *server) Addr() string {
+	return s.listener.Addr().String()
 }
 
 func (s *server) Sync(stream grpc.BidiStreamingServer[SyncRequest, SyncReply]) error {
@@ -93,27 +169,46 @@ func (s *server) Sync(stream grpc.BidiStreamingServer[SyncRequest, SyncReply]) e
 
 	p, ok := peer.FromContext(ctx)
 	if !ok {
-		return fmt.Errorf("failed to get peer from context")
+		return status.Error(codes.Internal, "failed to get peer from context")
 	}
 
 	md, ok := metadata.FromIncomingContext(ctx)
 	if !ok {
-		return fmt.Errorf("metadata not found in context")
+		return status.Error(codes.InvalidArgument, "metadata not found in context")
 	}
 
-	nodeName := md.Get("nodeName")
-	if len(nodeName) == 0 {
-		return fmt.Errorf("node name not found in context")
+	nodeName := md.Get("nodename")
+	if len(nodeName) == 0 || nodeName[0] == "" {
+		return status.Error(codes.InvalidArgument, "node name not found in context")
 	}
 
-	agentPort := md.Get("agentPort")
+	agentPort := md.Get("agentport")
 	if len(agentPort) == 0 {
-		return fmt.Errorf("agent port not found in context")
+		return status.Error(codes.InvalidArgument, "agent port not found in context")
 	}
-	port, _ := strconv.Atoi(agentPort[0])
+	port, err := strconv.Atoi(agentPort[0])
+	if err != nil || port < 1 || port > 65535 {
+		return status.Errorf(codes.InvalidArgument, "invalid agent port: %q", agentPort[0])
+	}
 
-	host := strings.Split(p.Addr.String(), ":")[0]
-	target := fmt.Sprintf("%s:%d", host, port)
+	host, _, err := net.SplitHostPort(p.Addr.String())
+	if err != nil {
+		return status.Errorf(codes.Internal, "failed to parse peer address %q: %v", p.Addr.String(), err)
+	}
+	target := net.JoinHostPort(host, strconv.Itoa(port))
+
+	agentClient, err := agent.NewClient(target, s.agentSec)
+	if err != nil {
+		return fmt.Errorf("failed to create agent client: %w", err)
+	}
+
+	s.addWorkerInfo(id, &WorkerInfo{
+		AgentClient: agentClient,
+		NodeName:    nodeName[0],
+		UUID:        id,
+		IPPort:      target,
+		LastSync:    timestamppb.Now(),
+	})
 
 	if err := stream.Send(&SyncReply{
 		Uuid: id,
@@ -121,40 +216,34 @@ func (s *server) Sync(stream grpc.BidiStreamingServer[SyncRequest, SyncReply]) e
 		return fmt.Errorf("failed to send join reply on master: %w", err)
 	}
 
-	agentClient, err := agent.NewClient(target)
-	if err != nil {
-		return fmt.Errorf("failed to create multipass client: %w", err)
-	}
-
-	s.addWorkerInfo(id, &WorkerInfo{
-		AgentClient: agentClient,
-		Stream:      stream,
-		NodeName:    nodeName[0],
-		UUID:        id,
-		IPPort:      target,
-		LastSync:    timestamppb.Now(),
-	})
-
-	log.Printf("joined node name: %s, uuid: %s", nodeName[0], id)
+	log.Printf("joined node name: %s, uuid: %s, agent: %s", nodeName[0], id, target)
 
 	return common.ListenBidiServer(stream, func(req *SyncRequest) error {
+		if req.GetState() == nil {
+			return nil
+		}
 		return s.updateState(id, req.GetState())
 	})
 }
 
-func NewServer(addr string) (Server, error) {
+func NewServer(addr string, sec common.SecurityConfig) (Server, error) {
+	opts, err := common.ServerOptions(addr, sec)
+	if err != nil {
+		return nil, err
+	}
+
 	lis, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, err
 	}
-	var opts []grpc.ServerOption
+
 	grpcServer := grpc.NewServer(opts...)
-	server := &server{
-		workersMu:     sync.RWMutex{},
-		workerInfoMap: map[string]*WorkerInfo{},
+	srv := &server{
+		workerInfoMap: make(map[string]*WorkerInfo),
 		listener:      lis,
 		grpcServer:    grpcServer,
+		agentSec:      sec,
 	}
-	RegisterRpcServer(grpcServer, server)
-	return server, nil
+	RegisterRpcServer(grpcServer, srv)
+	return srv, nil
 }

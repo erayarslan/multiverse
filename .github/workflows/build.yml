@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   build:
-    if: "!contains(github.event.commits[0].message, 'chore:')"
+    if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore:')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -25,13 +25,21 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.23'
+          go-version: '1.24'
 
-      - name: Prepare
+      - name: Install tools
+        run: make init
+
+      - name: Check generated protobufs
         run: |
-          make init
-          make lint
           make proto
+          git diff --exit-code
 
-      - name: Install dependencies and Build
-        run: go mod tidy && make build
+      - name: Lint
+        run: make lint
+
+      - name: Test
+        run: make test
+
+      - name: Build
+        run: make build

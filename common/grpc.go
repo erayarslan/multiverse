@@ -1,61 +1,54 @@
 package common
 
 import (
+	"errors"
 	"io"
-	"log"
 
 	"google.golang.org/grpc"
 )
 
-func ExecuteOnceWithBidiClient[Req any, Res any](stream grpc.BidiStreamingClient[Req, Res], req *Req) (res *Res, err error) {
-	err = stream.Send(req)
-	if err != nil {
+// ExecuteBidiStream sends req on a bidirectional gRPC stream, half-closes the send
+// direction, and drains all server replies until io.EOF. If onReply is non-nil it is
+// called for each reply as it arrives. The last reply received before io.EOF is returned.
+func ExecuteBidiStream[Req any, Res any](
+	stream grpc.BidiStreamingClient[Req, Res],
+	req *Req,
+	onReply func(res *Res),
+) (*Res, error) {
+	if err := stream.Send(req); err != nil {
 		return nil, err
 	}
-	defer func() {
-		if err := stream.CloseSend(); err != nil {
-			log.Printf("failed to close send: %v", err)
+	if err := stream.CloseSend(); err != nil {
+		return nil, err
+	}
+
+	var last *Res
+	for {
+		in, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			break
 		}
-	}()
-
-	in, err := stream.Recv()
-	if err != nil {
-		return nil, err
+		if err != nil {
+			return nil, err
+		}
+		last = in
+		if onReply != nil {
+			onReply(in)
+		}
 	}
 
-	return in, nil
+	return last, nil
 }
 
 func ListenBidiServer[Req any, Res any](stream grpc.BidiStreamingServer[Req, Res], f func(req *Req) error) error {
 	for {
 		req, err := stream.Recv()
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			break
 		}
-
 		if err != nil {
 			return err
 		}
-
-		if err = f(req); err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
-func ListenClientStreaming[Req any, Res any](stream grpc.ClientStreamingServer[Req, Res], f func(req *Req) error) error {
-	for {
-		req, err := stream.Recv()
-		if err == io.EOF {
-			break
-		}
-
-		if err != nil {
-			return err
-		}
-
 		if err = f(req); err != nil {
 			return err
 		}
@@ -67,14 +60,12 @@ func ListenClientStreaming[Req any, Res any](stream grpc.ClientStreamingServer[R
 func ListenBidiClient[Req any, Res any](stream grpc.BidiStreamingClient[Req, Res], f func(res *Res) error) error {
 	for {
 		res, err := stream.Recv()
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			break
 		}
-
 		if err != nil {
 			return err
 		}
-
 		if err = f(res); err != nil {
 			return err
 		}

@@ -1,11 +1,19 @@
-## multiverse (this is a work in progress, btw i forgot the work on this)
+## multiverse
 
-for my homelab
+Multipass cluster manager for homelabs (compatible with Multipass `v1.17.2+`).
 
-## test
+## build & test
 
 ```shell
-go run cmd/main.go --help
+go build -o multiverse ./cmd
+./multiverse --help
+go test -race ./...
+```
+
+Run real Multipass end-to-end tests on a host with Multipass installed:
+
+```shell
+go test -race -tags=multipass -v ./integration/...
 ```
 
 ## example
@@ -36,20 +44,29 @@ ubuntu@primary:~$
 ```text
 λ multiverse -client -nodes
 Node Name     IPv4                Cpu       Mem       Disk      Last Sync
-hostname      127.0.0.1:*****     1         1Gb       4Gb       2024-01-01 00:00:00 UTC
+hostname      127.0.0.1:*****     4         8.0GiB    50.0GiB   2026-01-01 00:00:00 UTC
 ```
 
 ```text
 λ multiverse -client -instances
 Node Name     Instance Name     State       IPv4              Image
-hostname      primary           Running     xxx.xxx.xxx.xxx   ??.?? ???
+hostname      primary           Running     xxx.xxx.xxx.xxx   24.04 LTS
 ```
 
 ```text
 λ multiverse -client -info
-Node Name     Instance Name     Cpu       Load               Disk                      Memory
-hostname      primary           1         0.07 0.02 0.00     2.5GiB out of 4.0GiB      1.3GiB out of 4.0GiB
+Node Name     Instance Name     State       Cpu       Load               Disk                      Memory
+hostname      primary           Running     1         0.07 0.02 0.00     2.5GiB out of 5.0GiB      1.3GiB out of 4.0GiB
 ```
+
+```text
+λ multiverse -client -launch -launch-instance-name=dev01 -launch-num-cores=2 -launch-mem-size=2G -launch-disk-space=10G
+instance dev01 launched on node hostname
+```
+
+### Security (multi-host clusters)
+
+When binding non-loopback addresses (e.g. `-master-addr=0.0.0.0:1337`, `-api-server-addr=0.0.0.0:1338`, `-multipass-proxy-bind=0.0.0.0`), configure TLS (`-tls-cert`, `-tls-key`, `-tls-ca`) and authentication (`-auth-token` / `MULTIVERSE_AUTH_TOKEN`, or client-certificate mTLS via `-tls-ca`), or pass `-insecure` explicitly.
 
 ## design
 
@@ -58,3 +75,7 @@ hostname      primary           1         0.07 0.02 0.00     2.5GiB out of 4.0Gi
   <source media="(prefers-color-scheme: light)" srcset=".assets/architecture-normal.svg">
   <img alt="Multiverse Architecture" src=".assets/architecture-dark.svg">
 </picture>
+
+## licensing note
+
+`multipass/multipass.proto` (and the generated protobuf bindings in `multipass/`) are derived from Canonical Multipass under GPLv3.

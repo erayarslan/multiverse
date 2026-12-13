@@ -1,6 +1,8 @@
 package role
 
+import "context"
+
 type Role interface {
-	Execute() error
+	Execute(ctx context.Context) error
 	GracefulShutdown() error
 }

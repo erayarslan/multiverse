@@ -10,9 +10,13 @@ message LaunchRequest {
   int32 num_cores = 2;
   string mem_size = 3;
   string disk_space = 4;
+  string image = 5;
+  string node_name = 6;
 }
 
 message LaunchReply {
+  string instance_name = 1;
+  string node_name = 2;
 }
 
 message GetInfoRequest {
@@ -32,6 +36,8 @@ message GetInfoInstance {
   string current_release = 11;
   string uptime = 12;
   google.protobuf.Timestamp creation_timestamp = 13;
+  string state = 14;
+  string os = 15;
 }
 
 message GetInfoReply {
@@ -42,9 +48,11 @@ message ShellRequest {
   bytes in_buffer = 1;
   int64 width = 2;
   int64 height = 3;
+  bool resize = 4;
 }
 
 message ShellReply {
   bytes out_buffer = 1;
   bytes err_buffer = 2;
+  optional int32 exit_code = 3;
 }
