@@ -17,8 +17,8 @@ endif
 
 init-go:
 	go install github.com/goreleaser/goreleaser/v2@latest
-	go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.10.1
-	go install golang.org/x/tools/go/analysis/passes/fieldalignment/cmd/fieldalignment@v0.27.0
+	go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
+	go install golang.org/x/tools/go/analysis/passes/fieldalignment/cmd/fieldalignment@v0.54.0
 	go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.35.2
 	go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.5.1
 

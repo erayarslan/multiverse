@@ -593,7 +593,9 @@ func TestClusterShellEndToEnd(t *testing.T) {
 	hangCancel()
 	_ = hangInW.Close()
 	_ = hangOutR.Close()
-	<-hangDone
+	if hangErr := <-hangDone; hangErr == nil {
+		t.Fatal("expected error when hanging shell context is canceled")
+	}
 
 	waitUntil(t, 3*time.Second, "worker SSH session cleaned up after client disconnect", func() bool {
 		return sshB.activeSessions.Load() == 0
