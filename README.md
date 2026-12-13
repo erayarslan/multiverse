@@ -5,7 +5,7 @@ Multipass cluster manager for homelabs (compatible with Multipass `v1.17.2+`).
 ## build & test
 
 ```shell
-go build -o multiverse ./cmd
+go build -o multiverse ./cmd/multiverse
 ./multiverse --help
 go test -race ./...
 ```
@@ -13,7 +13,7 @@ go test -race ./...
 Run real Multipass end-to-end tests on a host with Multipass installed:
 
 ```shell
-go test -race -tags=multipass -v ./integration/...
+go test -race -tags=multipass -v ./test/integration/...
 ```
 
 ## example
@@ -43,8 +43,8 @@ ubuntu@primary:~$
 
 ```text
 λ multiverse -client -nodes
-Node Name     IPv4                Cpu       Mem       Disk      Last Sync
-hostname      127.0.0.1:*****     4         8.0GiB    50.0GiB   2026-01-01 00:00:00 UTC
+Node Name     IPv4                Cpu       Mem                Disk                  Labels           Last Sync
+hostname      127.0.0.1:*****     4/8       8.0GiB/16.0GiB     50.0GiB/100.0GiB      disk=nvme        2026-01-01 00:00:00 UTC
 ```
 
 ```text
@@ -64,18 +64,26 @@ hostname      primary           Running     1         0.07 0.02 0.00     2.5GiB 
 instance dev01 launched on node hostname
 ```
 
+### VM Allocation & Scheduling
+
+`multiverse` schedules VM launches using Kubernetes-style allocatable accounting and atomic in-flight reservations:
+
+- **Master policies & overcommit**: `-scheduling-policy=spread|binpack` (`LeastAllocated` vs `MostAllocated`), `-cpu-overcommit`, `-mem-overcommit`, `-disk-overcommit` (all default to `1.0`).
+- **Worker reserves, labels & cordon**: `-reserve-cpu`, `-reserve-mem`, `-reserve-disk` (host OS headroom), `-labels=env=prod,disk=nvme`, `-unschedulable`.
+- **Per-launch requests vs limits & selectors**: `-launch-num-cores`/`-launch-mem-size`/`-launch-disk-space` (VM limits), optional `-launch-request-cores`/`-launch-request-mem`/`-launch-request-disk` (scheduling requests `<=` limits), `-launch-node-selector=disk=nvme`, `-launch-policy=binpack`.
+
 ### Security (multi-host clusters)
 
-When binding non-loopback addresses (e.g. `-master-addr=0.0.0.0:1337`, `-api-server-addr=0.0.0.0:1338`, `-multipass-proxy-bind=0.0.0.0`), configure TLS (`-tls-cert`, `-tls-key`, `-tls-ca`) and authentication (`-auth-token` / `MULTIVERSE_AUTH_TOKEN`, or client-certificate mTLS via `-tls-ca`), or pass `-insecure` explicitly.
+When binding non-loopback addresses (e.g. `-master-addr=0.0.0.0:1337`, `-api-server-addr=0.0.0.0:1338`, `-multipass-proxy-bind=0.0.0.0`), configure TLS (`-tls-cert`, `-tls-key`, `-tls-ca`) and either `-auth-token` / `MULTIVERSE_AUTH_TOKEN` (server-TLS + bearer auth) or `-tls-client-auth` (mTLS), or pass `-insecure` explicitly.
 
 ## design
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset=".assets/architecture-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset=".assets/architecture-normal.svg">
-  <img alt="Multiverse Architecture" src=".assets/architecture-dark.svg">
+  <source media="(prefers-color-scheme: dark)" srcset=".assets/design-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset=".assets/design-light.svg">
+  <img alt="Multiverse Architecture" src=".assets/design-dark.svg">
 </picture>
 
 ## licensing note
 
-`multipass/multipass.proto` (and the generated protobuf bindings in `multipass/`) are derived from Canonical Multipass under GPLv3.
+`proto/multipass/multipass.proto` (and the generated protobuf bindings in `proto/multipass/`) are derived from Canonical Multipass under GPLv3.

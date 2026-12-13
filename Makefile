@@ -1,4 +1,4 @@
-.PHONY: default init lint pre-commit proto build test test-multipass
+.PHONY: default init init-go lint pre-commit proto build test test-multipass
 
 default: init
 
@@ -15,13 +15,15 @@ else
 	endif
 endif
 
-init:
-	$(PROTOBUF_INSTALL_CMD)
+init-go:
 	go install github.com/goreleaser/goreleaser/v2@latest
 	go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.10.1
 	go install golang.org/x/tools/go/analysis/passes/fieldalignment/cmd/fieldalignment@v0.27.0
 	go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.35.2
 	go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.5.1
+
+init: init-go
+	$(PROTOBUF_INSTALL_CMD)
 
 lint:
 	$(LINT_CMD)
@@ -32,13 +34,13 @@ pre-commit:
 	make proto
 
 proto:
-	$(PROTOC_BASE_CMD) common/common.proto agent/agent.proto api/api.proto cluster/cluster.proto multipass/multipass.proto
+	$(PROTOC_BASE_CMD) proto/common/common.proto proto/agent/agent.proto proto/api/api.proto proto/cluster/cluster.proto proto/multipass/multipass.proto
 
 build:
-	go build -o multiverse ./cmd
+	go build -o multiverse ./cmd/multiverse
 
 test:
 	go test -race -v ./...
 
 test-multipass:
-	go test -race -tags=multipass -timeout=20m -v ./integration/...
+	go test -race -tags=multipass -timeout=20m -v ./test/integration/...

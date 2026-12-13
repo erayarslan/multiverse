@@ -1,0 +1,25 @@
+syntax = "proto3";
+package cluster;
+
+option go_package = "github.com/erayarslan/multiverse/proto/cluster;clusterpb";
+
+import "proto/agent/agent.proto";
+
+service Rpc {
+  rpc sync (stream SyncRequest) returns (stream SyncReply) {};
+}
+
+message State {
+  agent.Resource resource = 1;
+  repeated agent.Instance instances = 2;
+  map<string, string> labels = 3;
+  bool unschedulable = 4;
+}
+
+message SyncRequest {
+  State state = 1;
+}
+
+message SyncReply {
+  string uuid = 1;
+}

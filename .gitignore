@@ -1,7 +1,7 @@
 .idea
-main
-main.exe
-multiverse
-multiverse.exe
+/main
+/main.exe
+/multiverse
+/multiverse.exe
 pid
-dist/
+/dist/

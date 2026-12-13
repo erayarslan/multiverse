@@ -37,16 +37,20 @@ jobs:
       - name: Install Multipass
         run: |
           sudo snap install multipass --channel latest/stable
+          for i in $(seq 1 30); do
+            [ -S /var/snap/multipass/common/multipass_socket ] && break
+            sleep 2
+          done
           sudo chmod a+w /var/snap/multipass/common/multipass_socket
-          if [ -f /var/snap/multipass/common/data/multipassd/multipass_root_cert.pem ]; then
-            sudo chmod a+rx /var/snap/multipass/common/data /var/snap/multipass/common/data/multipassd
-            sudo chmod a+r /var/snap/multipass/common/data/multipassd/multipass_root_cert.pem
-          fi
 
       - name: Launch Multipass primary instance
         run: |
           multipass version
           multipass start --timeout 1200
+          if [ -f /var/snap/multipass/common/data/multipassd/multipass_root_cert.pem ]; then
+            sudo chmod a+rx /var/snap/multipass/common/data /var/snap/multipass/common/data/multipassd
+            sudo chmod a+r /var/snap/multipass/common/data/multipassd/multipass_root_cert.pem
+          fi
 
       - name: Checkout
         uses: actions/checkout@v4

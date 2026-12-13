@@ -1,0 +1,49 @@
+syntax = "proto3";
+package agent;
+
+option go_package = "github.com/erayarslan/multiverse/proto/agent;agentpb";
+
+import "proto/common/common.proto";
+
+service Rpc {
+  rpc info (common.GetInfoRequest) returns (common.GetInfoReply) {};
+  rpc shell (stream common.ShellRequest) returns (stream common.ShellReply) {};
+  rpc launch (common.LaunchRequest) returns (common.LaunchReply) {};
+}
+
+message CPU {
+  int32 total = 1;
+  int32 available = 2;
+  int32 allocated = 3;
+  int32 reserved = 4;
+}
+
+message Memory {
+  uint64 total = 1;
+  uint64 available = 2;
+  uint64 allocated = 3;
+  uint64 reserved = 4;
+}
+
+message Disk {
+  uint64 total = 1;
+  uint64 available = 2;
+  uint64 allocated = 3;
+  uint64 reserved = 4;
+}
+
+message Resource {
+  CPU cpu = 1;
+  Memory memory = 2;
+  Disk disk = 3;
+}
+
+message Instance {
+  string name = 1;
+  string state = 2;
+  repeated string ipv4 = 3;
+  string image = 4;
+  int32 cpu_cores = 5;
+  uint64 memory_bytes = 6;
+  uint64 disk_bytes = 7;
+}
