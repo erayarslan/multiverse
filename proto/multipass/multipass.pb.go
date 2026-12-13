@@ -690,7 +690,6 @@ type LaunchReply struct {
 	unknownFields protoimpl.UnknownFields
 
 	// Types that are assignable to CreateOneof:
-	//
 	//	*LaunchReply_VmInstanceName
 	//	*LaunchReply_LaunchProgress
 	//	*LaunchReply_CreateMessage
@@ -1670,7 +1669,6 @@ type DetailedInfoItem struct {
 	CpuCount       string          `protobuf:"bytes,5,opt,name=cpu_count,json=cpuCount,proto3" json:"cpu_count,omitempty"`
 	MountInfo      *MountInfo      `protobuf:"bytes,6,opt,name=mount_info,json=mountInfo,proto3" json:"mount_info,omitempty"`
 	// Types that are assignable to ExtraInfo:
-	//
 	//	*DetailedInfoItem_InstanceInfo
 	//	*DetailedInfoItem_SnapshotInfo
 	ExtraInfo isDetailedInfoItem_ExtraInfo `protobuf_oneof:"extra_info"`
@@ -2157,7 +2155,6 @@ type ListReply struct {
 	unknownFields protoimpl.UnknownFields
 
 	// Types that are assignable to ListContents:
-	//
 	//	*ListReply_InstanceList
 	//	*ListReply_SnapshotList
 	ListContents isListReply_ListContents `protobuf_oneof:"list_contents"`
